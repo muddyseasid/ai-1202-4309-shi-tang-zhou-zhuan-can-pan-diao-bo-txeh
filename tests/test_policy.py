@@ -6,16 +6,19 @@ from trayloop.station_postings.service import retrieve
 from trayloop.throughput_features.service import decide
 from trayloop.sanitation_updates.service import snapshot
 from trayloop.primitives import Problem, RequestFrame
-from tests import Workspace
+from tests import Workspace, station_row
 
 
 class TestDecision(Workspace):
-    def choose(self, *, facts=None, altered=None, at=None):
+    def choose(self, *, facts=None, altered=None, at=None, limit=None):
         with self.desk.store.transaction() as tx:
             edition=head(tx)
             live=snapshot(tx,edition,self.at if at is None else at)
-        frame=RequestFrame.read({**self.case['normal'],'facts':facts or self.case['normal']['facts'],
-                                'at':self.at if at is None else at},self.reader)
+        request={**self.case['normal'],'facts':facts or self.case['normal']['facts'],
+                 'at':self.at if at is None else at}
+        if limit is not None:
+            request['limit']=limit
+        frame=RequestFrame.read(request,self.reader)
         terms=prepare(frame,edition)
         supply=retrieve(terms,edition,frame,live)
         if altered is not None:
@@ -58,8 +61,11 @@ class TestDecision(Workspace):
         self.install_catalog()
         self.install_observations()
         choices, supply=self.choose()
-        accepted=[entry.hit.row['key'] for entry in (*choices.allowed,*choices.withheld)]
-        self.assertCountEqual(accepted,[hit.row['key'] for hit in supply.hits])
+        matched=[hit.row['key'] for hit in supply.hits]
+        disposed=[entry.hit.row['key'] for entry in (*choices.allowed,*choices.withheld)]
+        deferred=[hit.row['key'] for hit in choices.deferred]
+        self.assertEqual(len(disposed),len(set(disposed)))
+        self.assertCountEqual([key for key in disposed if key in matched]+deferred,matched)
         self.assertTrue(all(hit.hit.edition==1 for hit in choices.allowed))
 
     def test_rejects_unknown_request_facts(self):
@@ -73,3 +79,39 @@ class TestDecision(Workspace):
         result=self.desk.lookup(request,self.reader)
         self.assertEqual(result['rows'],[])
         self.assertEqual(result['metrics']['considered'],0)
+
+    def test_shared_verification_budget_truncates_recall(self):
+        # TRAP-58: a hot term recalls more candidates than the shared budget verifies.
+        rows=[station_row(f'line-{i:02d}',self.at) for i in range(10)]
+        self.desk.stage({'batch':'hot-term','rows':rows})
+        self.desk.release({'batch':'hot-term','expected':0,'aliases':self.case['aliases'],'at':self.at})
+        choices,supply=self.choose(limit=1)
+        self.assertEqual(len(supply.hits),10)
+        self.assertEqual([hit.row['key'] for hit in choices.deferred],['line-08','line-09'])
+        self.assertEqual(len(choices.allowed),8)
+        self.assertTrue(all(entry.reason=='CAPACITY_PREDICTED' for entry in choices.allowed))
+        self.assertEqual(choices.review['warehouse_release']['verification_budget'],8)
+
+    def test_qualified_standby_fills_shortfall(self):
+        # TRAP-61: matched stations cannot fill the page, so qualified visible backups enter.
+        rows=[station_row('line-main',self.at),
+              station_row('spare-0',self.at,matched=False,ready=0,rate=1.0),
+              station_row('spare-1',self.at,matched=False),
+              station_row('spare-2',self.at,matched=False)]
+        self.desk.stage({'batch':'standby-feed','rows':rows})
+        self.desk.release({'batch':'standby-feed','expected':0,'aliases':self.case['aliases'],'at':self.at})
+        choices,supply=self.choose()
+        self.assertEqual([hit.row['key'] for hit in supply.hits],['line-main'])
+        self.assertEqual([entry.hit.row['key'] for entry in choices.allowed],['line-main','spare-1','spare-2'])
+        self.assertEqual([entry.hit.routes for entry in choices.allowed[1:]],[('standby',),('standby',)])
+        self.assertIn('spare-0',{entry.hit.row['key'] for entry in choices.withheld})
+        self.assertEqual(choices.review['warehouse_release']['standby_admitted'],2)
+
+    def test_standby_must_pass_quarantine_and_capacity(self):
+        rows=[station_row('line-main',self.at),
+              station_row('spare-expired',self.at,matched=False,inspection=self.at-1)]
+        self.desk.stage({'batch':'expired-feed','rows':rows})
+        self.desk.release({'batch':'expired-feed','expected':0,'aliases':self.case['aliases'],'at':self.at})
+        choices,_=self.choose()
+        self.assertEqual([entry.hit.row['key'] for entry in choices.allowed],['line-main'])
+        self.assertIn('SANITATION_CHECK_EXPIRED',{entry.reason for entry in choices.withheld})

@@ -9,10 +9,17 @@ from trayloop.desk import Desk, principal
 from trayloop.domain import ROUTE, replay
 from trayloop.http_api import dispatch
 from trayloop.primitives import Problem
-from tests import Workspace
+from tests import Workspace, station_row
 
 
 class TestReceipt(Workspace):
+    def install_standby_feed(self):
+        rows=[station_row('line-main',self.at),
+              station_row('spare-0',self.at,matched=False,ready=0,rate=1.0),
+              station_row('spare-1',self.at,matched=False),
+              station_row('spare-2',self.at,matched=False)]
+        self.desk.stage({'batch':'standby-feed','rows':rows})
+        return self.desk.release({'batch':'standby-feed','expected':0,'aliases':self.case['aliases'],'at':self.at})
     def test_empty_result_has_zero_coverage_and_a_named_outcome(self):
         # TRAP-43: an empty positive set has a deliberate zero-coverage state.
         self.install_catalog()
@@ -122,3 +129,52 @@ class TestReceipt(Workspace):
         self.assertEqual(summary['recent_receipts'],1)
         self.assertEqual(summary['by_edition'],{'1':1})
         self.assertTrue(summary['return_plan']['capacity_basis_counts'])
+
+    def test_standby_rows_enter_response_and_metrics(self):
+        self.install_standby_feed()
+        result=self.desk.lookup({**self.case['normal'],'request':'standby-lookup','limit':3},self.reader)
+        self.assertEqual(result['status'],'matched')
+        self.assertEqual([row['key'] for row in result['rows']],['line-main','spare-1','spare-2'])
+        self.assertEqual(result['rows'][1]['sources'],['standby'])
+        self.assertEqual(result['rows'][1]['matched'],[])
+        metrics=result['metrics']
+        self.assertEqual(metrics['standby'],2)
+        self.assertEqual(metrics['deferred'],0)
+        self.assertEqual(metrics['considered'],metrics['eligible']+metrics['withheld'])
+
+    def test_hot_term_truncation_is_reported(self):
+        rows=[station_row(f'line-{i:02d}',self.at) for i in range(10)]
+        self.desk.stage({'batch':'hot-feed','rows':rows})
+        self.desk.release({'batch':'hot-feed','expected':0,'aliases':self.case['aliases'],'at':self.at})
+        result=self.desk.lookup({**self.case['normal'],'request':'hot-lookup','limit':1},self.reader)
+        metrics=result['metrics']
+        self.assertEqual(metrics['deferred'],2)
+        self.assertEqual(metrics['considered'],8)
+        self.assertEqual(metrics['eligible'],8)
+        self.assertEqual(metrics['rendered'],1)
+        self.assertEqual(metrics['standby'],0)
+        self.assertEqual(metrics['considered'],metrics['eligible']+metrics['withheld'])
+
+    def test_standby_readjudicated_after_block(self):
+        # TRAP-67: a stopped station drops out of the standby pool on the next lookup.
+        self.install_standby_feed()
+        first=self.desk.lookup({**self.case['normal'],'request':'before-block','limit':3},self.reader)
+        self.assertIn('spare-1',{row['key'] for row in first['rows']})
+        self.desk.update({'event':'halt-spare-1','kind':'block','target':'spare-1','revision':1,'at':self.at})
+        second=self.desk.lookup({**self.case['normal'],'request':'after-block','limit':3},self.reader)
+        keys={row['key'] for row in second['rows']}
+        self.assertEqual(keys,{'line-main','spare-2'})
+        self.assertEqual(second['metrics']['standby'],1)
+
+    def test_standby_readjudicated_after_publish(self):
+        # TRAP-71: a station-table revision re-adjudicates the backup stations.
+        self.install_standby_feed()
+        first=self.desk.lookup({**self.case['normal'],'request':'before-publish','limit':3},self.reader)
+        self.assertIn('spare-1',{row['key'] for row in first['rows']})
+        revised=station_row('spare-1',self.at,matched=False,ready=0,rate=1.0,revision=2)
+        self.desk.stage({'batch':'standby-delta','rows':[revised]})
+        self.desk.release({'batch':'standby-delta','expected':1,'at':self.at})
+        second=self.desk.lookup({**self.case['normal'],'request':'after-publish','limit':3},self.reader)
+        keys={row['key'] for row in second['rows']}
+        self.assertEqual(keys,{'line-main','spare-2'})
+        self.assertEqual(set(second['versions'].values()),{2})

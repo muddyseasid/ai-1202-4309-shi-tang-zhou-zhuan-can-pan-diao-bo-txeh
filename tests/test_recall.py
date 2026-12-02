@@ -59,6 +59,21 @@ class TestRecall(Workspace):
         result=self.search(query=self.case['normal']['query']+' -'+term)
         self.assertEqual(result.hits,())
 
+    def test_standby_pool_holds_visible_unmatched_rows(self):
+        self.install_catalog()
+        result=self.search()
+        self.assertEqual({hit.row['key'] for hit in result.hits},{'desk-a','desk-b'})
+        self.assertEqual({hit.row['key'] for hit in result.standby},{'work-notice'})
+        self.assertTrue(all(hit.routes==('standby',) for hit in result.standby))
+        self.assertTrue(all(hit.edition==1 for hit in result.standby))
+
+    def test_exclusion_extends_to_standby_pool(self):
+        self.install_catalog()
+        term=self.case['feed']['rows'][0]['tags'][0]
+        result=self.search(query=self.case['normal']['query']+' -'+term)
+        self.assertEqual(result.hits,())
+        self.assertEqual({hit.row['key'] for hit in result.standby},{'work-notice'})
+
     def test_retrieval_is_version_bound(self):
         self.install_catalog()
         with self.desk.store.transaction() as tx:

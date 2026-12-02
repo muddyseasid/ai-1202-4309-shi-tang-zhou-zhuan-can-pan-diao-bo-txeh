@@ -9,6 +9,24 @@ from trayloop.desk import Desk, principal
 from trayloop.domain import sample_document
 
 
+def station_row(key, at, *, matched=True, ready=200, queue=0, rate=3.0, unit='trays_min',
+                minutes=60, inspection=None, audience=('reader','reviewer'), group='north',
+                opens=None, closes=None, revision=1):
+    if matched:
+        label, body, tags = f'洗消线{key}', '餐盘交接按每小时清洗件数折算，洗消完成的待发件可直接拨给南侧餐厅。', ['餐盘','洗消']
+    else:
+        label, body, tags = f'周转台{key}', '周转器具交接登记与回执底稿。', ['周转']
+    return {
+        'key': key, 'revision': revision, 'label': label, 'body': body,
+        'market': 'canteen', 'group': group,
+        'opens': at-3600 if opens is None else opens,
+        'closes': at+28800 if closes is None else closes,
+        'audience': list(audience), 'tags': tags,
+        'fields': {'unit': unit, 'rate': rate, 'minutes': minutes, 'ready': ready, 'queue': queue,
+                   'fallback': 60, 'inspection_until': at+1800 if inspection is None else inspection},
+    }
+
+
 class Workspace(TestCase):
     def setUp(self):
         root = TemporaryDirectory()

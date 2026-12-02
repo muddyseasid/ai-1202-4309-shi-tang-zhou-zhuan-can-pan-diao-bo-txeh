@@ -17,8 +17,9 @@ def compile_result(frame, query, retrieved, decided):
     withheld = Counter()
     for violation in decided.withheld:
         withheld.update([violation.reason])
-    assessed = len(retrieved.hits)
-    if assessed != offered+sum(withheld.values()):
+    assessed = offered+sum(withheld.values())
+    reinforced = sum(1 for entry in (*decided.allowed,*decided.withheld) if 'standby' in entry.hit.routes)
+    if assessed+len(decided.deferred) != len(retrieved.hits)+reinforced:
         raise RuntimeError('result ledger differs from the reviewed shortlist')
     indicators = {concept:False for concept in query.positive}
     for document in output:
@@ -27,7 +28,9 @@ def compile_result(frame, query, retrieved, decided):
                 indicators[term] = True
     coverage = sum(indicators.values())/len(indicators) if indicators else 0
     metrics = dict(rendered=kept,eligible=offered,withheld=len(decided.withheld),
-                   considered=assessed,indexed=retrieved.pool_size,query_coverage=coverage)
+                   considered=assessed,indexed=retrieved.pool_size,query_coverage=coverage,
+                   deferred=len(decided.deferred),
+                   standby=sum(1 for choice in decided.allowed if 'standby' in choice.hit.routes))
     return output,withheld,metrics
 
 

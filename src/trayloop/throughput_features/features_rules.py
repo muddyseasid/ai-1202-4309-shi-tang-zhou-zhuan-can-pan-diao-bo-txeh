@@ -33,22 +33,46 @@ def forecast(facility, reading, order, at):
     return max(0, facility['ready'] + washable - facility['queue']), source
 
 
-def evaluate(hits, shipment, frame, states, intent):
-    counted, rejected = [], []
-    for hit in hits:
-        entry = hit.row
-        plant = entry['fields']
-        current = states.get(entry['key'])
-        if plant['inspection_until'] <= frame.at:
-            rejected.append(refuse(hit, 'SANITATION_CHECK_EXPIRED'))
-            continue
-        forecasted, source = forecast(plant, current.reading if current else {}, shipment, frame.at)
-        if forecasted < shipment.needed:
-            rejected.append(refuse(hit, 'CAPACITY_SHORT', estimated=forecasted, source=source, deficit=shipment.needed-forecasted))
-            continue
-        counted.append(allow(hit, 'CAPACITY_PREDICTED', float(forecasted-shipment.needed), available=forecasted,
-                             committed=shipment.needed, rate_source=source, inspection_until=plant['inspection_until']))
-    return sorted(counted, key=lambda estimate: (-estimate.value, estimate.hit.row['key'])) + rejected
+def verification_budget(size):
+    """One verification budget per request, shared by every recall lane."""
+    return max(8, 2*size)
+
+
+def assess(hit, shipment, frame, states):
+    entry = hit.row
+    plant = entry['fields']
+    current = states.get(entry['key'])
+    if plant['inspection_until'] <= frame.at:
+        return refuse(hit, 'SANITATION_CHECK_EXPIRED')
+    forecasted, source = forecast(plant, current.reading if current else {}, shipment, frame.at)
+    if forecasted < shipment.needed:
+        return refuse(hit, 'CAPACITY_SHORT', estimated=forecasted, source=source, deficit=shipment.needed-forecasted)
+    return allow(hit, 'CAPACITY_PREDICTED', float(forecasted-shipment.needed), available=forecasted,
+                 committed=shipment.needed, rate_source=source, inspection_until=plant['inspection_until'])
+
+
+def evaluate(hits, shipment, frame, states):
+    decisions = [assess(hit, shipment, frame, states) for hit in hits]
+    counted = sorted((entry for entry in decisions if entry.eligible),
+                     key=lambda estimate: (-estimate.value, estimate.hit.row['key']))
+    rejected = [entry for entry in decisions if not entry.eligible]
+    return (*counted, *rejected)
+
+
+def reinforce(standby, shortfall, budget, shipment, frame, states):
+    """Admit visible non-matched stations while slots and budget remain."""
+    admitted, refused = [], []
+    for hit in standby:
+        if len(admitted) >= shortfall or budget <= 0:
+            break
+        budget -= 1
+        decision = assess(hit, shipment, frame, states)
+        if decision.eligible:
+            admitted.append(decision)
+        else:
+            refused.append(decision)
+    admitted.sort(key=lambda entry: (-entry.value, entry.hit.row['key']))
+    return admitted, refused
 
 
 

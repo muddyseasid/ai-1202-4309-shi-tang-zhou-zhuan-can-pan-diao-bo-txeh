@@ -17,6 +17,7 @@ class Retrieval:
     hits: tuple[Hit, ...]
     pool_size: int
     route_counts: dict
+    standby: tuple[Hit, ...] = ()
 
 
 def visible_listing(row, actor, instant, signal):
